@@ -97,6 +97,8 @@ A number that quietly loses its connection is the failure that actually costs yo
 
 The whole design problem is noise. WhatsApp drops sockets constantly and Baileys reconnects in seconds — alerting on every `connection: close` would train you to ignore alerts within an hour, which is worse than having none. So a routine drop gets a three-minute grace period and never alerts if it recovers; `logged-out` and `conflict` alert immediately because they never self-heal; a number that has never connected is treated as unpaired rather than broken; and recovery is announced so a resolved alert doesn't leave you guessing.
 
+An outage that lasts is said again: an hour after the first alert, then every six hours, until the number is back. A linked number that fails to connect after a restart counts as an outage too. And when WhatsApp refuses the gateway's client version — it retires old WhatsApp Web builds, and answers them with a 405 — the alert says that, rather than "disconnected": the gateway asks WhatsApp which build is current before every connection, so that one should normally fix itself within a retry.
+
 ### Health
 
 - **`/api/health`** — liveness. 200 whenever the process is up, *including with zero numbers configured*, because Pironman gates deploys on it: a readiness check here would mean a fresh deployment could never go healthy long enough for anyone to add the first number. Counts only, no identifying detail — it is unauthenticated.

@@ -21,6 +21,7 @@ import { useMongoAuthState } from "./authState.js";
 import { MediaStore } from "./media.js";
 import { fetchSafeMedia } from "./ssrf.js";
 import { WebhookSender } from "./webhook.js";
+import { CLIENT_VERSION_REFUSED, waVersions, type WaVersion } from "./waVersion.js";
 import {
     classify,
     mentionedJidsOf,
@@ -140,6 +141,16 @@ export class Session {
     pairingCode?: string;
     me?: { id: string; name?: string };
     lastError?: string;
+    /** The status WhatsApp closed the last socket with, while it stays closed. */
+    lastCloseCode?: number;
+    /**
+     * Whether this number has been linked to a phone, as far as its stored
+     * credentials say. A linked number that is not connected is an outage; an
+     * unlinked one is just waiting for its QR. See alerts.ts.
+     */
+    paired = false;
+    /** The WhatsApp Web build the current socket presented. See waVersion.ts. */
+    private waVersion?: WaVersion;
     connectedAt?: Date;
 
     /**
@@ -243,8 +254,19 @@ export class Session {
         this.clearAuth = clear;
 
         this.status = state.creds.registered ? "connecting" : "awaiting-pairing";
+        // `registered` is only ever set by the pairing-code flow; a number
+        // linked by QR has an identity (`me`) and nothing else to show for it.
+        this.paired = !!state.creds.me?.id || !!state.creds.registered;
+
+        // Asked for rather than assumed: the build baked into Baileys is refused
+        // (405) once WhatsApp retires it, for every number at once. See
+        // waVersion.ts. This can take a few seconds, so the socket may have been
+        // stopped or replaced meanwhile — whoever did that owns it now.
+        this.waVersion = await waVersions.current();
+        if (!current()) return;
 
         this.sock = makeWASocket({
+            ...(this.waVersion ? { version: this.waVersion } : {}),
             auth: {
                 creds: state.creds,
                 // The cache matters more than it looks: Signal key reads happen on
@@ -510,6 +532,8 @@ export class Session {
             this.reconnectAttempts = 0;
             this.connectedAt = new Date();
             this.lastError = undefined;
+            this.lastCloseCode = undefined;
+            waVersions.connected(this.waVersion);
             const meId = this.sock?.user?.id;
             this.me = meId ? { id: meId, name: this.sock?.user?.name } : undefined;
             this.log.info({ me: this.me }, "whatsapp connected");
@@ -546,6 +570,22 @@ export class Session {
                     "Check for a second gateway instance, then restart."
                 );
                 return;
+            }
+
+            this.lastCloseCode = code;
+            if (code === CLIENT_VERSION_REFUSED) {
+                // Not a dropped socket: WhatsApp will not talk to this build at
+                // all. Retrying the same one is pointless, so forget it — the
+                // next attempt asks what the current build is. Said at `error`
+                // once per outage; the retries after it stay at `warn`.
+                waVersions.refused(this.waVersion);
+                this.lastError = `WhatsApp refused this client version (${this.waVersion?.join(".") ?? "the one baked into Baileys"})`;
+                if (this.reconnectAttempts === 0) {
+                    this.log.error(
+                        { version: this.waVersion?.join(".") ?? "baked-in" },
+                        "WhatsApp refused this client version (405) — asking for the current one and retrying"
+                    );
+                }
             }
 
             this.status = "connecting";

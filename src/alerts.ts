@@ -21,11 +21,29 @@ import type { Session, SessionStatus } from "./session.js";
  *   - a number that has never connected is not an incident, it's an unpaired
  *     number waiting for someone to scan a QR
  *   - recovery is announced too, so a resolved alert doesn't leave you wondering
+ *
+ * Two holes in that, both found on 2026-12-01, when WhatsApp refused this
+ * gateway's client version and every number stayed down for 17 hours:
+ *
+ *   - One message is not enough for an outage that lasts. It was sent at four
+ *     in the morning and nothing followed it. Quiet does not mean once: a number
+ *     still down an hour later, and every six hours after that, says so again.
+ *   - "Never connected" was judged per process, so a number that was linked
+ *     and fine yesterday counted as unpaired after any restart — a gateway
+ *     restarted into the outage (the obvious thing to try) alerted nobody.
+ *     Whether a number is linked is a fact about its credentials, and
+ *     `Session.paired` says it.
  */
 
 /** How long a number may be disconnected before it's worth telling you about. */
-const GRACE_MS = 3 * 60_000;
+export const GRACE_MS = 3 * 60_000;
 const SWEEP_MS = 30_000;
+/** Still down this long after the first alert: say so again. */
+export const FIRST_REMINDER_MS = 60 * 60_000;
+/** And then this often, for as long as it lasts. */
+export const REMINDER_EVERY_MS = 6 * 60 * 60_000;
+/** The status WhatsApp refuses an outdated client build with. See waVersion.ts. */
+const CLIENT_VERSION_REFUSED = 405;
 
 /** These don't recover on their own, so waiting out the grace period helps nobody. */
 const TERMINAL: ReadonlySet<SessionStatus> = new Set(["logged-out", "conflict"]);
@@ -73,6 +91,9 @@ interface Tracked {
     downSince?: number;
     /** Whether we've already told them about this outage. */
     alerted: boolean;
+    /** When we last said anything about this outage, and how many times. */
+    lastAlertAt?: number;
+    reminders: number;
     /** A number that has never connected is unpaired, not broken. */
     everConnected: boolean;
     lastStatus?: SessionStatus;
@@ -115,15 +136,15 @@ export class ConnectionWatcher {
     private track(session: Session): Tracked {
         let t = this.state.get(session.id);
         if (!t) {
-            t = { alerted: false, everConnected: session.status === "connected" };
+            t = { alerted: false, reminders: 0, everConnected: session.status === "connected" };
             this.state.set(session.id, t);
         }
         return t;
     }
 
-    private sweep() {
+    /** One pass over every number. `now` is a parameter so tests can move the clock. */
+    sweep(now: number = Date.now()) {
         if (this.shuttingDown) return;
-        const now = Date.now();
         const live = new Set<string>();
 
         for (const session of this.manager.all()) {
@@ -142,12 +163,18 @@ export class ConnectionWatcher {
                 }
                 t.alerted = false;
                 t.downSince = undefined;
+                t.lastAlertAt = undefined;
+                t.reminders = 0;
                 t.lastStatus = status;
                 continue;
             }
 
-            // Never connected — it's waiting to be paired, which is not a fault.
-            if (!t.everConnected) {
+            // Not linked to a phone — it's waiting to be paired, which is not a
+            // fault. A linked number counts from the first sweep, though it has
+            // not connected in THIS process yet: the grace period covers a normal
+            // boot, and a boot that never connects is exactly an outage.
+            if (!t.everConnected && !session.paired) {
+                t.downSince = undefined;
                 t.lastStatus = status;
                 continue;
             }
@@ -163,7 +190,17 @@ export class ConnectionWatcher {
 
             if ((!t.alerted && (terminal || overdue)) || escalated) {
                 t.alerted = true;
+                t.lastAlertAt = now;
                 void this.notifier.send(this.describeOutage(session, now - t.downSince));
+            } else if (t.alerted && t.lastAlertAt !== undefined) {
+                // Still down. Terminal states too: they need a person, and a
+                // person who missed the first message needs a second.
+                const wait = t.reminders === 0 ? FIRST_REMINDER_MS : REMINDER_EVERY_MS;
+                if (now - t.lastAlertAt >= wait) {
+                    t.reminders++;
+                    t.lastAlertAt = now;
+                    void this.notifier.send(`⏰ Still down. ${this.describeOutage(session, now - t.downSince)}`);
+                }
             }
 
             t.lastStatus = status;
@@ -193,8 +230,18 @@ export class ConnectionWatcher {
                 `"Restart" in the console.\n${console_}`
             );
         }
+        const lasted = mins < 120 ? `${mins} minute${mins === 1 ? "" : "s"}` : `${Math.round(mins / 60)} hours`;
+        if (session.lastCloseCode === CLIENT_VERSION_REFUSED) {
+            return (
+                `🔴 ${session.id}: WhatsApp is refusing this gateway's client version (for ~${lasted})\n\n` +
+                `This is not a dropped connection and it affects every number at once. ` +
+                `The gateway asks WhatsApp for the current version on each retry, so it should clear by itself ` +
+                `within a minute or two; if you are reading this, it has not, and the Baileys library ` +
+                `needs updating.\n${console_}`
+            );
+        }
         return (
-            `⚠️ ${session.id} has been disconnected for ~${mins} minute${mins === 1 ? "" : "s"}\n\n` +
+            `⚠️ ${session.id} has been disconnected for ~${lasted}\n\n` +
             `Status: ${session.status}${session.lastError ? `\nLast error: ${session.lastError}` : ""}\n` +
             `It is still retrying. You'll get another message when it recovers.\n${console_}`
         );

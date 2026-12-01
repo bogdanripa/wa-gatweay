@@ -65,7 +65,9 @@ It is fail-*closed*, not lax: no key means the management router is replaced who
 
 **`WA_MONGO_DB` empty means "whatever the connection string names."** A managed database's user is authorised for exactly the database in its URL path. A hardcoded name doesn't fail at connect — it connects, then throws `Unauthorized` on the first `createIndex`, which reads like a broken schema. That cost a deploy; the error is now wrapped to say so.
 
-**Connection alerts must stay quiet to stay useful.** `alerts.ts` deliberately does *not* fire on every disconnect: WhatsApp drops sockets constantly and Baileys reconnects within seconds, so a naive alert-on-close trains the operator to ignore it within an hour. The grace period, the immediate path for `logged-out`/`conflict`, and the "never connected is not an incident" rule are the whole point — don't simplify them away. A failed alert must never take down the thing it is watching, which is why every send is caught.
+**Connection alerts must stay quiet to stay useful.** `alerts.ts` deliberately does *not* fire on every disconnect: WhatsApp drops sockets constantly and Baileys reconnects within seconds, so a naive alert-on-close trains the operator to ignore it within an hour. The grace period, the immediate path for `logged-out`/`conflict`, and the "never connected is not an incident" rule are the whole point — don't simplify them away. A failed alert must never take down the thing it is watching, which is why every send is caught. Quiet is not *once*, though: a number still down an hour after its alert, and every six hours after that, says so again — a single message at four in the morning was all anyone heard of a 17-hour outage (2026-12-01). And "never connected" is about the number, not the process: `Session.paired` (its stored credentials have an identity) is what makes a linked number count from the first sweep after a restart, so a gateway restarted *into* an outage still alerts.
+
+**The WhatsApp Web build is asked for, never assumed.** Baileys bakes one in, and WhatsApp retires old builds without notice: the handshake is then refused with a **405** for every number at once, on every retry, and from the outside it looks like an ordinary reconnect loop. That is the 2026-12-01 outage — three numbers, 17 hours, 2,000 refused reconnects. `waVersion.ts` asks WhatsApp's own web client what it is serving (then Baileys' main branch, then the build that last connected, then Baileys' own), caches it for six hours, and drops the cache the moment a build is refused. Don't pin a version "to be safe" — a pinned build is exactly what broke — and don't remove the fallbacks: `fetchLatestWaWebVersion` answers a failed fetch with the baked-in build marked `isLatest: false` rather than throwing, which is why only `isLatest` answers count. The smoke test's QR check is the proof this works: it fails on any build WhatsApp refuses.
 
 **Everything is WhatsApp Cloud API shaped, both directions.** `cloud.ts` builds every outbound event and parses every send; the older payload builders, the per-number dialect setting and the per-verb send routes are all gone. One shape, one place to keep honest.
 
@@ -161,7 +163,7 @@ Inbound image/GIF/voice downloads now happen only when the number has a webhook 
 ## Testing
 
 ```bash
-npm run build && npm test          # 126 unit tests: mappers, Cloud shapes, chatlog, OAuth, sniffing, upload cleanup
+npm run build && npm test          # 152 unit tests: mappers, Cloud shapes, chatlog, OAuth, sniffing, upload cleanup, WA version, alerts
 npm run test:smoke                 # 114 boot checks, real mongod, two numbers, MCP OAuth flow and uploads
                                    # SMOKE_PORT=9791 … if 8791-8793 are taken
 npm run dev:console                # the console on http://127.0.0.1:8080
