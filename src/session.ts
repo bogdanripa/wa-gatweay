@@ -2157,6 +2157,26 @@ export class Session {
         });
     }
 
+    /**
+     * Every jid a chat reference can stand for: as typed, the chat it names
+     * (resolved, and as WhatsApp addresses it), and a LID's phone form. A
+     * chat-limited MCP grant matches against these, so it holds whichever way
+     * the chat is written.
+     */
+    async chatJidsOf(input: string): Promise<string[]> {
+        const jid = toWaJid(input);
+        if (!jid) return [];
+        const chat = await this.findChat(jid).catch(() => null);
+        const pn = await this.quietPn(jid);
+        return [jid, chat?.jid, chat?.rawJid, pn].filter((x): x is string => !!x);
+    }
+
+    /** The same, for the chat a known message is in. Empty for an id this gateway doesn't know. */
+    async chatJidsOfMessage(messageId: string): Promise<string[]> {
+        const key = await this.recallKey(messageId);
+        return key ? this.chatJidsOf(key.remoteJid) : [];
+    }
+
     /** Display name for a 1:1 chat or a contact: address book first, then what they call themselves. */
     private static nameOf(c?: Partial<ContactDoc> | null): string | undefined {
         return c?.name || c?.notify || c?.verifiedName || undefined;

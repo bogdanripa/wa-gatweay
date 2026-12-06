@@ -7,6 +7,7 @@ import type { SessionManager } from "./sessions.js";
 import { NotFoundError, ValidationError } from "./sessionStore.js";
 import { digitsOf } from "./jid.js";
 import { isAllowedRedirectUri, pkceMatches, redirectWith } from "./oauthRules.js";
+import { parseScopedChats } from "./chatScope.js";
 
 /**
  * OAuth 2.1 for `/api/mcp`, as the MCP authorization spec lays it out: this
@@ -79,13 +80,17 @@ export class OAuthService {
 
     // ------------------------------------------------------------ resource side
 
-    /** The number an access token acts as, or null. A number whose MCP was switched off answers null too. */
-    async sessionForAccessToken(token: string) {
+    /**
+     * The number an access token acts as, and the chats it is limited to (none
+     * means the whole account), or null. A number whose MCP was switched off
+     * answers null too.
+     */
+    async grantForAccessToken(token: string) {
         if (!token) return null;
         const grant = await this.stores.oauthGrants.findOne({ _id: hash(token), kind: "access" });
         if (!grant?.sessionId || grant.expiresAt.getTime() <= Date.now()) return null;
         const session = this.manager.byIdOrNull(grant.sessionId);
-        return session?.mcpEnabled ? session : null;
+        return session?.mcpEnabled ? { session, chats: grant.chats?.length ? grant.chats : undefined } : null;
     }
 
     /** Assistants currently connected to a number: one per approval, however often it has refreshed. */
@@ -99,6 +104,7 @@ export class OAuthService {
             approvedAt: g.approvedAt,
             // Refresh rotates, so the newest refresh token's birth is the last time it came back.
             lastSeenAt: g.createdAt,
+            chats: g.chats?.length ? g.chats : undefined,
         }));
     }
 
@@ -217,8 +223,14 @@ export class OAuthService {
         };
     }
 
-    async approve(requestId: string, sessionId: string, req: Request): Promise<string> {
+    async approve(requestId: string, sessionId: string, req: Request, chatsInput?: unknown): Promise<string> {
         const r = await this.pendingRequest(requestId);
+        let chats: string[] | undefined;
+        try {
+            chats = parseScopedChats(chatsInput);
+        } catch (e) {
+            throw new ValidationError(`chat limit: ${e instanceof Error ? e.message : String(e)}`);
+        }
         const session = this.manager.byIdOrNull(String(sessionId || "").toLowerCase());
         if (!session) throw new ValidationError("pick a number");
         if (!session.mcpEnabled) {
@@ -238,10 +250,11 @@ export class OAuthService {
             redirectUri: r.redirectUri,
             codeChallenge: r.codeChallenge,
             scope: r.scope,
+            ...(chats ? { chats } : {}),
             expiresAt: after(CODE_TTL_S),
             createdAt: new Date(),
         });
-        logger.warn({ session: session.id, client: r.clientName }, "MCP assistant approved");
+        logger.warn({ session: session.id, client: r.clientName, limitedTo: chats?.length }, "MCP assistant approved");
         return redirectWith(r.redirectUri, { code, state: r.state, iss: issuerOf(req) });
     }
 
@@ -313,6 +326,8 @@ export class OAuthService {
             sessionId: session.id,
             redirectUri: from.redirectUri,
             scope: from.scope,
+            // Carried through every refresh: a limited approval stays limited for its whole life.
+            ...(from.chats?.length ? { chats: from.chats } : {}),
             familyId,
             approvedAt,
             createdAt: new Date(),

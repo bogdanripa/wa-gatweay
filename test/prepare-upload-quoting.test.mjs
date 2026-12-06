@@ -11,7 +11,7 @@ const { makeMcpRouter } = await import("../dist/mcp.js");
 test("MCP prepare_upload single-quote escapes filename so shell metacharacters cannot execute", async () => {
     const fakeSession = { id: "s1", displayPhoneNumber: "15550001111" };
     const fakeManager = { byTokenOrNull: () => null };
-    const fakeOauth = { sessionForAccessToken: async () => fakeSession };
+    const fakeOauth = { grantForAccessToken: async () => ({ session: fakeSession }) };
     const fakeUploads = {
         create: (_sid, _filename) => ({ id: "up-1", url: "https://gw.example/api/upload/up-1" }),
     };

@@ -15,6 +15,7 @@ import { isGroupJid, toWaJid } from "./jid.js";
 import { MAX_UPLOAD_BYTES, type UploadStore } from "./uploads.js";
 import { sendKindFor } from "./sniff.js";
 import { fitForModel } from "./imageFit.js";
+import { describeScope, inScope } from "./chatScope.js";
 
 
 
@@ -91,7 +92,28 @@ const chatRef = z
             "Use search_contacts or list_chats to find it."
     );
 
-export function buildMcpServer(session: Session, uploads: UploadStore): McpServer {
+/**
+ * `chats`, when given, is the grant's chat limit (`chatScope.ts`): every tool
+ * that names a chat or a message checks it, list and search answers are
+ * filtered to it, and anything that can't be placed in a listed chat is
+ * refused. Unlimited grants pass undefined and see no difference.
+ */
+export function buildMcpServer(session: Session, uploads: UploadStore, chats?: readonly string[]): McpServer {
+    const limited = !!chats?.length;
+    const scope = limited ? chats : undefined;
+    const outside = (what: string) =>
+        new Error(`${what} is outside what this connection may use. It is limited to: ${describeScope(scope!)}.`);
+    /** Throws unless the chat is in scope. */
+    const checkChat = async (chat: string) => {
+        if (!scope) return;
+        if (!inScope(scope, await session.chatJidsOf(chat))) throw outside(`"${chat}"`);
+    };
+    /** Throws unless the message is in a chat that is in scope. Unknown ids are refused too. */
+    const checkMessage = async (id: string) => {
+        if (!scope) return;
+        if (!inScope(scope, await session.chatJidsOfMessage(id))) throw outside(`message ${id}`);
+    };
+
     const server = new McpServer(
         { name: "whatsapp", version: "1.0.0" },
         {
@@ -100,7 +122,8 @@ export function buildMcpServer(session: Session, uploads: UploadStore): McpServe
                 "Messages you send go out as this person — confirm content and recipient with the user before sending, " +
                 "editing or deleting. Find people and groups with search_contacts or list_chats; read a conversation " +
                 "with read_chat before replying to it. Chat history is fetched live from the account's phone, so " +
-                "read_chat and search_chat need that phone online and take a few seconds per page.",
+                "read_chat and search_chat need that phone online and take a few seconds per page." +
+                (scope ? ` This connection is limited to these chats only: ${describeScope(scope)}. Every other chat is refused.` : ""),
         }
     );
 
@@ -140,7 +163,8 @@ export function buildMcpServer(session: Session, uploads: UploadStore): McpServe
             annotations: { readOnlyHint: true },
         },
         async ({ limit, unread_only }) => {
-            const chats = await session.listChats({ limit, unreadOnly: unread_only });
+            const all = await session.listChats({ limit: scope ? 100 : limit, unreadOnly: unread_only });
+            const chats = scope ? all.filter((c) => inScope(scope, [c.chat_id])).slice(0, limit) : all;
             if (!chats.length) return text(unread_only ? "No unread chats." : "No chats seen yet.");
             return text(
                 chats
@@ -169,7 +193,8 @@ export function buildMcpServer(session: Session, uploads: UploadStore): McpServe
             annotations: { readOnlyHint: true },
         },
         async ({ query, limit }) => {
-            const found = await session.searchContacts(query, limit);
+            const hits = await session.searchContacts(query, scope ? 50 : limit);
+            const found = scope ? hits.filter((c: any) => inScope(scope, [c.chat_id])).slice(0, limit) : hits;
             if (!found.length) return text(`Nobody matching "${query}". Try part of the name or number, or check_number for someone new.`);
             return text(
                 found
@@ -201,6 +226,7 @@ export function buildMcpServer(session: Session, uploads: UploadStore): McpServe
             annotations: { readOnlyHint: true },
         },
         async ({ chat, limit, before }) => {
+            await checkChat(chat);
             const cursor = before ? decodeCursor(before) : undefined;
             if (before && !cursor) return failure("That `before` cursor is not one read_chat issued.");
             const page = await session.readChat(chat, { limit, before: cursor ?? undefined });
@@ -231,6 +257,7 @@ export function buildMcpServer(session: Session, uploads: UploadStore): McpServe
             annotations: { readOnlyHint: true },
         },
         async ({ chat, query, scan, limit }) => {
+            await checkChat(chat);
             const r = await session.searchChat(chat, query, { scan, limit });
             const names = await session.senderNames(r.chat, r.hits);
             const head = `${r.hits.length} match(es) for "${query}" in ${chatTitle(r.chat)}, newest first — ${r.scanned} message(s) scanned.`;
@@ -252,6 +279,7 @@ export function buildMcpServer(session: Session, uploads: UploadStore): McpServe
             annotations: { readOnlyHint: true },
         },
         async ({ message_id }) => {
+            await checkMessage(message_id);
             const media = await session.mediaOf(message_id);
             const mime = media.mimetype.split(";")[0];
             if (media.kind === "image" || media.kind === "sticker") {
@@ -288,6 +316,7 @@ export function buildMcpServer(session: Session, uploads: UploadStore): McpServe
         async ({ group }) => {
             const jid = toWaJid(group);
             if (!isGroupJid(jid)) return failure(`"${group}" is not a group id (they end in @g.us).`);
+            await checkChat(jid);
             const { meta, participants } = await session.groupInfo(jid);
             const lines = participants.map(
                 (p, i) =>
@@ -312,6 +341,7 @@ export function buildMcpServer(session: Session, uploads: UploadStore): McpServe
             annotations: { readOnlyHint: true },
         },
         async ({ phones }) => {
+            if (scope) throw new Error("check_number isn't available on a connection limited to specific chats.");
             const r = await session.checkNumbers(phones);
             return text(r.map((x) => `${x.phone}: ${x.on_whatsapp ? "on WhatsApp" : "not on WhatsApp"}`).join("\n"));
         }
@@ -322,6 +352,8 @@ export function buildMcpServer(session: Session, uploads: UploadStore): McpServe
     const send = async (to: string, kind: CloudSendKind, replyTo?: string) => {
         const jid = toWaJid(to);
         if (!jid) throw new Error(`"${to}" is not a phone number or group id`);
+        await checkChat(to);
+        if (replyTo) await checkMessage(replyTo);
         const { messageId: id } = await session.sendCloud({
             to: jid,
             recipientType: isGroupJid(jid) ? "group" : "individual",
@@ -408,6 +440,8 @@ export function buildMcpServer(session: Session, uploads: UploadStore): McpServe
             annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
         },
         async ({ to, type, upload_id, url, data, caption, filename, reply_to }) => {
+            // Before any upload is read or any URL fetched, not just at the send.
+            await checkChat(to);
             const given = [upload_id, url, data].filter(Boolean).length;
             if (given !== 1) return failure("Give exactly one of `upload_id`, `url` or `data`.");
 
@@ -452,6 +486,7 @@ export function buildMcpServer(session: Session, uploads: UploadStore): McpServe
             annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
         },
         async ({ message_id, emoji }) => {
+            await checkMessage(message_id);
             await session.react(message_id, emoji);
             return text(emoji ? `Reacted ${emoji}.` : "Reaction removed.");
         }
@@ -466,6 +501,7 @@ export function buildMcpServer(session: Session, uploads: UploadStore): McpServe
             annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
         },
         async ({ chat }) => {
+            await checkChat(chat);
             await session.markChatRead(chat);
             return text("Marked read.");
         }
@@ -480,6 +516,7 @@ export function buildMcpServer(session: Session, uploads: UploadStore): McpServe
             annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
         },
         async ({ message_id, text: body }) => {
+            await checkMessage(message_id);
             await session.editMessage(message_id, body);
             return text("Edited.");
         }
@@ -494,6 +531,7 @@ export function buildMcpServer(session: Session, uploads: UploadStore): McpServe
             annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
         },
         async ({ message_id }) => {
+            await checkMessage(message_id);
             await session.deleteMessage(message_id);
             return text("Deleted for everyone.");
         }
@@ -510,8 +548,9 @@ export function makeMcpRouter(manager: SessionManager, oauth: OAuthService, uplo
 
     router.all("/mcp", async (req: Request, res: Response) => {
         const token = bearerOf(req);
-        const session = await oauth.sessionForAccessToken(token).catch(() => null);
-        if (!session) {
+        const grant = await oauth.grantForAccessToken(token).catch(() => null);
+        const session = grant?.session;
+        if (!grant || !session) {
             // The commonest mistake is pasting the bot token, so say which one
             // this is — the token itself is never logged.
             const isBotToken = !!token && !!manager.byTokenOrNull(token);
@@ -547,7 +586,7 @@ export function makeMcpRouter(manager: SessionManager, oauth: OAuthService, uplo
             return;
         }
 
-        const server = buildMcpServer(session, uploads);
+        const server = buildMcpServer(session, uploads, grant.chats);
         const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
         res.on("close", () => {
             void transport.close();

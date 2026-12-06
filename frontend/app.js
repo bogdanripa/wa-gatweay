@@ -491,7 +491,7 @@ function mcpSummary(n) {
     if (!n.mcpEnabled) return "off";
     const clients = n.mcpClients || [];
     if (!clients.length) return "on — no assistant connected yet";
-    return `on — ${clients.map((c) => `${c.name} (since ${new Date(c.approvedAt).toLocaleDateString()})`).join(", ")}`;
+    return `on — ${clients.map((c) => `${c.name} (since ${new Date(c.approvedAt).toLocaleDateString()}${c.chats ? `, limited to ${c.chats.length} chat${c.chats.length === 1 ? "" : "s"}` : ""})`).join(", ")}`;
 }
 
 function showToken(id, token) {

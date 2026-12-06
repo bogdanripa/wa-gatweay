@@ -108,6 +108,7 @@ What *is* kept is a pointer: `rememberKey` stores the message proto for an inbou
 - Never redirect on an unverified `client_id`/`redirect_uri` — those errors are shown, not sent back (open redirector). Codes, requests and refresh tokens are single-use (`findOneAndDelete` before validating, so a failed PKCE check still burns the code). Everything is stored as SHA-256 of the secret.
 - Registration is open (every MCP client self-registers) and throttled per IP; it grants nothing until approved. Unused clients age out after 180 days.
 - `authorize.html` frame-busts and never auto-approves, even with the key remembered.
+- **A grant can be limited to a few chats**, typed on `authorize.html` at approval and stored as `chats` on the code and every access/refresh token after it (`chatScope.ts` is the pure rule). Every tool that names a chat or a message checks it — including `reply_to`, and before `send_media` reads an upload — lists and searches are filtered, and `check_number` is off. It fails closed: an unknown message id or an unresolved LID is outside the scope, which is why an entry can't be a LID. A grant with no `chats` is the whole account, as before; don't make an empty list mean anything else.
 
 WhatsApp's servers hold no history and offer no search, so there is nothing to "call" for a search. `read_chat`/`search_chat` ask the **phone** for history with `fetchMessageHistory` (an ON_DEMAND peer request: ≤50 messages older than a given key), answer from that, and keep the result only in the bounded in-memory `Session.fetched` map so a model can react to or quote what it just read. Don't add a messages collection to make search faster — "metadata, never content" was chosen over that explicitly. What Mongo holds for MCP is the chat list (`ChatDoc`: name, last activity, unread, and `anchor`, the newest key per chat, which is the only thing a history request can start from) and names (`ContactDoc`).
 
@@ -148,6 +149,7 @@ Inbound image/GIF/voice downloads now happen only when the number has a webhook 
 | `mcp.ts` | `/api/mcp` — MCP tools over one number, stateless, OAuth-protected |
 | `oauth.ts` | OAuth 2.1 server for MCP: discovery, registration, authorize, token, revoke |
 | `oauthRules.ts` | **pure** — PKCE, redirect-URI and response-URL rules |
+| `chatScope.ts` | **pure** — the chat limit an MCP grant can carry |
 | `uploads.ts` | one-time upload links for MCP sends: streaming receive, caps, sweep |
 | `sniff.ts` | **pure** — file type from magic bytes, and which WhatsApp kind to send it as |
 | `imageFit.ts` | shrink an image to what the model accepts |

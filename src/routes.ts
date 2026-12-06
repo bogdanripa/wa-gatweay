@@ -531,7 +531,7 @@ export function makeManagementRouter(manager: SessionManager, oauth: OAuthServic
 
     router.post("/oauth/requests/:id/approve", async (req, res) => {
         try {
-            res.json({ redirect: await oauth.approve(req.params.id, String(req.body?.number || ""), req) });
+            res.json({ redirect: await oauth.approve(req.params.id, String(req.body?.number || ""), req, req.body?.chats) });
         } catch (e) {
             fail(res, e);
         }

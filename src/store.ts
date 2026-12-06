@@ -210,6 +210,12 @@ export interface OAuthGrantDoc {
     clientName?: string;
     /** When the family was approved. */
     approvedAt?: Date;
+    /**
+     * code/access/refresh: the only chats this grant may touch, as jids (see
+     * `chatScope.ts`). Absent means the whole account — the default, and what
+     * every grant approved before this field existed has.
+     */
+    chats?: string[];
     expiresAt: Date;
     createdAt: Date;
 }
