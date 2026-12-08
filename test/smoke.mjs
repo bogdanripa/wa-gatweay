@@ -405,6 +405,29 @@ try {
         sendAJson?.error?.message !== sendBJson?.error?.message
     );
 
+    // --- leaving a group ------------------------------------------------------
+    // A real leave needs a paired number; these prove the route's wiring: it
+    // sits behind the bot-token middleware, refuses non-groups before touching
+    // the socket, and says "not connected" as a retryable 503.
+
+    const LEAVE = `${base}/groups/120363012345678901@g.us/leave`;
+    const leaveNoAuth = await fetch(LEAVE, { method: "POST" });
+    check("leaving a group needs a bot token", leaveNoAuth.status === 401, `status=${leaveNoAuth.status}`);
+
+    const leaveMgmt = await fetch(LEAVE, { method: "POST", headers: authOf(MGMT_KEY) });
+    check("the management key does not open the leave route", leaveMgmt.status === 401, `status=${leaveMgmt.status}`);
+
+    const leaveDown = await fetch(LEAVE, { method: "POST", headers: authOf(tokenA) });
+    const leaveDownJson = await leaveDown.json().catch(() => null);
+    check(
+        "leaving on a number that isn't connected is a 503 naming it",
+        leaveDown.status === 503 && /session "alpha-bot" not connected/.test(leaveDownJson?.error?.message || ""),
+        `status=${leaveDown.status} ${leaveDownJson?.error?.message || ""}`
+    );
+
+    const leaveNotGroup = await fetch(`${base}/groups/12025550111/leave`, { method: "POST", headers: authOf(tokenA) });
+    check("leaving something that isn't a group is a 400", leaveNotGroup.status === 400, `status=${leaveNotGroup.status}`);
+
     // --- request validation ---------------------------------------------------
 
     const badBody = await fetch(`${base}/1/messages`, {

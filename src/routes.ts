@@ -17,6 +17,7 @@ import {
     parseCloudSendRequest,
 } from "./cloud.js";
 import { toWaJid, toUserId } from "./jid.js";
+import { isLeavableGroupJid, leaveFailure } from "./groupLeave.js";
 import { sniffMime } from "./sniff.js";
 
 const SAFE_MEDIA_MIMES = new Set([
@@ -145,6 +146,30 @@ export function makeApiRouter(manager: SessionManager): Router {
             // A 404 reads as "couldn't fetch it", which a client can fall back from
             // using the roster it already received in the group event.
             fail(res, e, 404);
+        }
+    });
+
+    /**
+     * Leave a group. No body; the token picks the number, as for every route
+     * here, so a bot can only ever take its own number out of a group.
+     *
+     * 404 means WhatsApp says we are not in it (already left, removed, or no
+     * such group) — the outcome the caller wanted, so it can treat it as done.
+     * 503 is "not connected right now", worth retrying; 502 is anything else.
+     */
+    router.post("/groups/:groupId/leave", async (req: ApiRequest, res) => {
+        const jid = toWaJid(req.params.groupId);
+        if (!isLeavableGroupJid(jid)) {
+            refused(req, "not a group id");
+            res.status(400).json({ error: { message: "groupId is not a group id (…@g.us)" } });
+            return;
+        }
+        try {
+            await sessionOf(req).leaveGroup(jid);
+            res.json({ id: req.params.groupId, left: true });
+        } catch (e) {
+            const { status, message } = leaveFailure(e);
+            res.status(status).json({ error: { message } });
         }
     });
 

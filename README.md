@@ -125,6 +125,7 @@ Paths are relative to the base URL, which is `https://<host>/api`:
 |---|---|
 | `POST /<PHONE_NUMBER_ID>/messages` | every send — text, media, location, reaction, poll, and the `status: "read"` update |
 | `GET /groups/:id` | a group's roster and subject |
+| `POST /groups/:id/leave` | leave a group the number is in — `200 {id, left: true}`; `404` not a member (already out, or no such group); `400` not a group id; `503` number not connected; `502` anything else WhatsApp said |
 | `GET /<MEDIA_ID>` | Meta's media lookup — turns a document id from a webhook into a URL |
 | `GET /documents/<MEDIA_ID>` | the document itself, streamed from WhatsApp, never stored here |
 
