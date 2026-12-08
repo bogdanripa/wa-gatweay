@@ -18,6 +18,7 @@ import { logger, baileysLogger } from "./log.js";
 import { scopedId, type ChatDoc, type ContactDoc, type Stores } from "./store.js";
 import { describeMessage, isConversationMessage, matchesQuery, type HistoryAnchor } from "./chatlog.js";
 import { useMongoAuthState } from "./authState.js";
+import { NotConnectedError, assertLeft, leaveStanza, waErrorCode } from "./groupLeave.js";
 import { MediaStore } from "./media.js";
 import { fetchSafeMedia } from "./ssrf.js";
 import { WebhookSender } from "./webhook.js";
@@ -1282,6 +1283,12 @@ export class Session {
             action: selfRemoved ? "remove_self" : String(u.action || ""),
             participants: affected,
         });
+        // Dropped above already, but the webhook delivery is awaited, and a
+        // groups.update/upsert landing meanwhile re-caches the roster with us in
+        // it. getGroupMetadata serves a cached roster with no age limit once the
+        // refresh fails — and after a removal it always fails — so a re-cached
+        // entry would tell every later GET /groups/:id we are still a member.
+        if (selfRemoved) this.groupCache.delete(u.id);
     }
 
     /**
@@ -1706,6 +1713,36 @@ export class Session {
                 name: p.name || p.notify || undefined,
             }))
         );
+    }
+
+    /**
+     * Leave a group this number is in, then forget its roster.
+     *
+     * The cache drop is the point as much as the leave: once we are out, the
+     * metadata refresh is refused, and getGroupMetadata answers a refused
+     * refresh with the cached roster — us included — forever. A consumer that
+     * checks the roster to decide whether it is still in the group would undo
+     * the leave on its own.
+     *
+     * The stanza is sent and its reply checked here rather than via
+     * `sock.groupLeave`, which reports a timeout as success (see groupLeave.ts).
+     */
+    async leaveGroup(jid: string): Promise<void> {
+        if (!this.sock || this.status !== "connected") {
+            throw new NotConnectedError(`session "${this.id}" not connected (status: ${this.status})`);
+        }
+        try {
+            const reply = await this.sock.query(leaveStanza(jid) as any);
+            assertLeft(reply, jid);
+        } catch (e) {
+            this.log.warn(
+                { session: this.id, jid, status: waErrorCode(e), err: (e as Error)?.message },
+                "leave failed"
+            );
+            throw e;
+        }
+        this.groupCache.delete(jid);
+        this.log.info({ session: this.id, jid }, "left group");
     }
 
     async groupInfo(jid: string) {
