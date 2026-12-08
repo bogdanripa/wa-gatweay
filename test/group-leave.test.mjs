@@ -7,6 +7,7 @@ import {
     NotConnectedError,
     assertLeft,
     isLeavableGroupJid,
+    isNotMember,
     leaveFailure,
     leaveStanza,
 } from "../dist/groupLeave.js";
@@ -79,3 +80,20 @@ function catchOf(fn) {
     }
     throw new Error("did not throw");
 }
+
+// GEP-216: GET /groups/:id on a group we left. groupMetadata throws the same
+// stanza errors the leave does; those are "not a member", and nothing else is.
+test("a group lookup WhatsApp refuses as forbidden is 'not a member'", () => {
+    for (const code of [403, 404, 406]) assert.equal(isNotMember(stanzaError(code, "forbidden")), true);
+    assert.equal(isNotMember(new LeaveError("WhatsApp refused the leave (403)", 403)), true);
+});
+
+test("connection trouble and other refusals are not 'not a member'", () => {
+    assert.equal(isNotMember(new NotConnectedError('session "a" not connected (status: connecting)')), false);
+    assert.equal(isNotMember(stanzaError(429, "rate-overlimit")), false);
+    assert.equal(isNotMember(stanzaError(500, "internal-server-error")), false);
+    // Boom's statusCode is Baileys' own disconnect reason, never WhatsApp's answer.
+    assert.equal(isNotMember(new Boom("Not Found-ish", { statusCode: 404 })), false);
+    assert.equal(isNotMember(new Error("forbidden")), false);
+    assert.equal(isNotMember(undefined), false);
+});

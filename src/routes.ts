@@ -17,7 +17,7 @@ import {
     parseCloudSendRequest,
 } from "./cloud.js";
 import { toWaJid, toUserId } from "./jid.js";
-import { isLeavableGroupJid, leaveFailure } from "./groupLeave.js";
+import { NOT_MEMBER_MESSAGE, isLeavableGroupJid, isNotMember, leaveFailure } from "./groupLeave.js";
 import { sniffMime } from "./sniff.js";
 
 const SAFE_MEDIA_MIMES = new Set([
@@ -143,6 +143,14 @@ export function makeApiRouter(manager: SessionManager): Router {
                 participants_count: participants.length,
             });
         } catch (e) {
+            // WhatsApp says we are not in it: the probe of a group we left gets
+            // this every time, so it is an answer at `info`, not an `error`
+            // (GEP-216). The message lets a client tell it from a failed fetch.
+            if (isNotMember(e)) {
+                logger.info({ session: sessionOf(req).id, jid: toWaJid(req.params.groupId) }, "group lookup: not a member");
+                res.status(404).json({ error: { message: NOT_MEMBER_MESSAGE } });
+                return;
+            }
             // A 404 reads as "couldn't fetch it", which a client can fall back from
             // using the roster it already received in the group event.
             fail(res, e, 404);

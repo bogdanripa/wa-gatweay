@@ -18,7 +18,7 @@ import { logger, baileysLogger } from "./log.js";
 import { scopedId, type ChatDoc, type ContactDoc, type Stores } from "./store.js";
 import { describeMessage, isConversationMessage, matchesQuery, type HistoryAnchor } from "./chatlog.js";
 import { useMongoAuthState } from "./authState.js";
-import { NotConnectedError, assertLeft, leaveStanza, waErrorCode } from "./groupLeave.js";
+import { NotConnectedError, assertLeft, isNotMember, leaveStanza, waErrorCode } from "./groupLeave.js";
 import { MediaStore } from "./media.js";
 import { fetchSafeMedia } from "./ssrf.js";
 import { WebhookSender } from "./webhook.js";
@@ -1671,6 +1671,13 @@ export class Session {
             this.groupCache.set(jid, { meta, at: Date.now() });
             return meta;
         } catch (e) {
+            // Not a member is WhatsApp's answer, not a failed refresh: serving
+            // the cached roster here would tell a consumer we are still in a
+            // group we left or were removed from (GEP-216).
+            if (isNotMember(e)) {
+                this.groupCache.delete(jid);
+                throw e;
+            }
             // A stale name is enormously better than no name. WhatsApp
             // rate-limits these queries and the socket may be mid-reconnect, so
             // a refresh failing is routine — but dropping the group's name from
