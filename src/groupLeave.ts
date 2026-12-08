@@ -103,12 +103,25 @@ export function waErrorCode(e: unknown): number | undefined {
     return undefined;
 }
 
+/**
+ * WhatsApp answered that this number is not in the group (already left,
+ * removed, or no such group). An answer, not a fault: it is what every lookup
+ * of a group we left gets, so it must not log as an error or be papered over
+ * with a cached roster.
+ */
+export function isNotMember(e: unknown): boolean {
+    if (e instanceof NotConnectedError) return false;
+    const code = waErrorCode(e);
+    return code !== undefined && NOT_MEMBER_CODES.has(code);
+}
+
+export const NOT_MEMBER_MESSAGE = "not a member of this group";
+
 /** HTTP status and message for a failed leave. */
 export function leaveFailure(e: unknown): { status: number; message: string } {
     if (e instanceof NotConnectedError) return { status: 503, message: e.message };
-    const code = waErrorCode(e);
-    if (code !== undefined && NOT_MEMBER_CODES.has(code)) {
-        return { status: 404, message: "not a member of this group" };
+    if (isNotMember(e)) {
+        return { status: 404, message: NOT_MEMBER_MESSAGE };
     }
     return { status: 502, message: e instanceof Error ? e.message : String(e) };
 }

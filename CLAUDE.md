@@ -168,7 +168,7 @@ Inbound image/GIF/voice downloads now happen only when the number has a webhook 
 ## Testing
 
 ```bash
-npm run build && npm test          # 163 unit tests: mappers, Cloud shapes, chatlog, OAuth, sniffing, upload cleanup, WA version, alerts
+npm run build && npm test          # 165 unit tests: mappers, Cloud shapes, chatlog, OAuth, sniffing, upload cleanup, WA version, alerts
 npm run test:smoke                 # 118 boot checks, real mongod, two numbers, MCP OAuth flow and uploads
                                    # SMOKE_PORT=9791 … if 8791-8793 are taken
 npm run dev:console                # the console on http://127.0.0.1:8080
