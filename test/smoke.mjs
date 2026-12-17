@@ -428,6 +428,38 @@ try {
     const leaveNotGroup = await fetch(`${base}/groups/12025550111/leave`, { method: "POST", headers: authOf(tokenA) });
     check("leaving something that isn't a group is a 400", leaveNotGroup.status === 400, `status=${leaveNotGroup.status}`);
 
+    // Joining by invite link: the same wiring proofs. A real join needs a
+    // paired number and a live link.
+    const JOIN = `${base}/groups/join`;
+    const joinBody = (invite) => ({ method: "POST", body: JSON.stringify({ invite }) });
+    const jsonAuth = (token) => ({ ...authOf(token), "content-type": "application/json" });
+    const LINK = "https://chat.whatsapp.com/AbCdEfGhIjKlMnOpQrStUv";
+
+    const joinNoAuth = await fetch(JOIN, { ...joinBody(LINK), headers: { "content-type": "application/json" } });
+    check("joining a group needs a bot token", joinNoAuth.status === 401, `status=${joinNoAuth.status}`);
+
+    const joinMgmt = await fetch(JOIN, { ...joinBody(LINK), headers: jsonAuth(MGMT_KEY) });
+    check("the management key does not open the join route", joinMgmt.status === 401, `status=${joinMgmt.status}`);
+
+    const joinDown = await fetch(JOIN, { ...joinBody(LINK), headers: jsonAuth(tokenA) });
+    const joinDownJson = await joinDown.json().catch(() => null);
+    check(
+        "joining on a number that isn't connected is a 503 that says so",
+        joinDown.status === 503 && joinDownJson?.error?.reason === "not_connected",
+        `status=${joinDown.status} ${joinDownJson?.error?.reason || ""}`
+    );
+
+    const joinNotLink = await fetch(JOIN, { ...joinBody("https://example.com/AbCdEfGhIjKlMnOpQrStUv"), headers: jsonAuth(tokenA) });
+    const joinNotLinkJson = await joinNotLink.json().catch(() => null);
+    check(
+        "joining with something that isn't an invite link is a 400",
+        joinNotLink.status === 400 && joinNotLinkJson?.error?.reason === "invalid_link",
+        `status=${joinNotLink.status}`
+    );
+
+    const joinEmpty = await fetch(JOIN, { method: "POST", headers: authOf(tokenA) });
+    check("joining with no body is a 400", joinEmpty.status === 400, `status=${joinEmpty.status}`);
+
     // --- request validation ---------------------------------------------------
 
     const badBody = await fetch(`${base}/1/messages`, {

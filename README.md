@@ -126,6 +126,7 @@ Paths are relative to the base URL, which is `https://<host>/api`:
 | `POST /<PHONE_NUMBER_ID>/messages` | every send — text, media, location, reaction, poll, and the `status: "read"` update |
 | `GET /groups/:id` | a group's roster and subject |
 | `POST /groups/:id/leave` | leave a group the number is in — `200 {id, left: true}`; `404` not a member (already out, or no such group); `400` not a group id; `503` number not connected; `502` anything else WhatsApp said |
+| `POST /groups/join` | join a group from its invite link — body `{ "invite": "<chat.whatsapp.com link, the message it came in, or the bare code>" }`. `200 {id, name, subject, participants_count, joined: true}`, with `already_member: true` when the number was in it before the call; `202 {…, joined: false, pending: true}` when the group's admins approve new members and a request was filed instead. A join that happened is followed by one `groups[]` event whose `change` is an `add` naming the number. Refusals carry `error.reason`: `400`/`404 invalid_link`, `410 revoked_link`, `403 not_allowed`, `409 group_full`, `429 rate_limited`, `503 not_connected`, `502 failed` |
 | `GET /<MEDIA_ID>` | Meta's media lookup — turns a document id from a webhook into a URL |
 | `GET /documents/<MEDIA_ID>` | the document itself, streamed from WhatsApp, never stored here |
 

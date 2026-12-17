@@ -19,6 +19,7 @@ import { scopedId, type ChatDoc, type ContactDoc, type Stores } from "./store.js
 import { describeMessage, isConversationMessage, matchesQuery, type HistoryAnchor } from "./chatlog.js";
 import { useMongoAuthState } from "./authState.js";
 import { NotConnectedError, assertLeft, isNotMember, leaveStanza, waErrorCode } from "./groupLeave.js";
+import { JoinAnnouncements, inviteStanza, isAlreadyMember, joinErrorCode, readInviteInfo, readJoin } from "./groupJoin.js";
 import { MediaStore } from "./media.js";
 import { fetchSafeMedia } from "./ssrf.js";
 import { WebhookSender } from "./webhook.js";
@@ -126,6 +127,8 @@ export class Session {
     private saveCreds: () => Promise<void> = async () => {};
     private clearAuth: () => Promise<void> = async () => {};
     private groupCache = new Map<string, { meta: GroupMetadata; at: number }>();
+    /** Joins by invite link in flight, so each is announced to the consumer once (groupJoin.ts). */
+    private joins = new JoinAnnouncements();
     /** Absent when this number has no cap configured. */
     private limiter?: RateLimiter;
     private webhook: WebhookSender;
@@ -1230,7 +1233,12 @@ export class Session {
         // Free metadata — this event already carries everything a fetch would
         // return, so caching it here spares a rate-limited round trip later.
         for (const g of groups) this.cacheGroup(g);
-        for (const g of groups) await this.emitGroupEvent(g.id, g, { action: "upsert", participants: [] });
+        for (const g of groups) {
+            // A join by link this gateway already announced (joinGroup): the
+            // consumer has heard "you were just added" once, and greets on it.
+            if (!this.joins.claim(g.id)) continue;
+            await this.emitGroupEvent(g.id, g, { action: "upsert", participants: [] });
+        }
     }
 
     private async onGroupsUpdate(groups: Partial<GroupMetadata>[]) {
@@ -1248,6 +1256,9 @@ export class Session {
     private async onParticipants(u: { id: string; participants: any[]; action: string }) {
         const cached = this.groupCache.get(u.id);
         this.groupCache.delete(u.id);
+        // Our own join by link, already announced by joinGroup — or about to
+        // be: claimed here, before the first await, so the two cannot both go.
+        if (u.action === "add" && (u.participants || []).some((p) => this.isSelf(p)) && !this.joins.claim(u.id)) return;
         // Who was added/removed/promoted. Baileys hands these over as JIDs or,
         // in v7, as objects carrying the LID and phone-number forms side by
         // side; either way the consumer gets numbers, resolved like a sender's.
@@ -1750,6 +1761,93 @@ export class Session {
         }
         this.groupCache.delete(jid);
         this.log.info({ session: this.id, jid }, "left group");
+    }
+
+    /** Is this participant — a JID, or v7's object with both forms — the linked number? */
+    private isSelf(p: unknown): boolean {
+        const myPn = digitsOf(this.sock?.user?.id || "");
+        const myLid = digitsOf(this.sock?.user?.lid || "");
+        const o = p && typeof p === "object" ? (p as { id?: unknown; phoneNumber?: unknown; lid?: unknown }) : undefined;
+        const forms = o ? [o.id, o.phoneNumber, o.lid] : [p];
+        return forms.some((f) => {
+            const d = typeof f === "string" ? digitsOf(f) : "";
+            return !!d && (d === myPn || d === myLid);
+        });
+    }
+
+    /**
+     * Join a group from an invite code, and say which of three things happened:
+     * in, already in, or waiting for an admin to approve.
+     *
+     * Three round trips, each for a reason. The lookup turns a dead link into
+     * its own answer before anything is attempted, and is the only place the
+     * group's name comes from when the join ends as a request. The roster read
+     * answers "already in" from WhatsApp rather than from the accept, so a
+     * number that is in the group is never announced as newly added. The accept
+     * is sent and its reply read here rather than via `sock.groupAcceptInvite`,
+     * which reports a timeout as a join to `undefined` (see groupJoin.ts).
+     *
+     * A join that happened is announced to the consumer as an `add` naming this
+     * number — once, even when WhatsApp's own notification arrives too.
+     */
+    async joinGroup(code: string): Promise<{ jid: string; subject: string; size: number; outcome: "joined" | "already" | "pending" }> {
+        if (!this.sock || this.status !== "connected") {
+            throw new NotConnectedError(`session "${this.id}" not connected (status: ${this.status})`);
+        }
+        const sock = this.sock;
+        let jid: string | undefined;
+        try {
+            const info = readInviteInfo(await sock.query(inviteStanza(code, "get") as any));
+            jid = info.jid;
+            const answer = { jid: info.jid, subject: info.subject, size: info.size };
+
+            // Only a member can read a group's roster, so reading it is the answer.
+            try {
+                const meta = await sock.groupMetadata(info.jid);
+                if (meta.participants.some((p) => this.isSelf(p))) {
+                    this.groupCache.set(info.jid, { meta, at: Date.now() });
+                    this.log.info({ session: this.id, jid: info.jid }, "join by link: already a member");
+                    return { ...answer, subject: meta.subject || info.subject, outcome: "already" };
+                }
+            } catch {
+                // Not a member (the usual answer), or the read failed: the accept decides.
+            }
+
+            this.joins.begin(info.jid);
+            let res: { jid: string; pending: boolean };
+            try {
+                res = readJoin(await sock.query(inviteStanza(code, "set") as any));
+            } catch (e) {
+                this.joins.cancel(info.jid);
+                if (isAlreadyMember(e)) {
+                    this.log.info({ session: this.id, jid: info.jid }, "join by link: already a member");
+                    return { ...answer, outcome: "already" };
+                }
+                throw e;
+            }
+            if (res.pending) {
+                this.joins.cancel(info.jid);
+                this.log.info({ session: this.id, jid: res.jid }, "join by link: waiting for an admin's approval");
+                return { ...answer, jid: res.jid, outcome: "pending" };
+            }
+
+            // Whatever was cached for this group predates us being in it.
+            this.groupCache.delete(res.jid);
+            this.log.info({ session: this.id, jid: res.jid }, "joined group by link");
+            if (this.joins.claim(res.jid)) {
+                // Not awaited: the caller is told now, and a consumer's greeting
+                // must not hold the answer to its own request open.
+                void this.emitGroupEvent(res.jid, undefined, {
+                    action: "add",
+                    participants: [jidNormalizedUser(sock.user?.id || "")].filter(Boolean),
+                });
+            }
+            return { ...answer, jid: res.jid, outcome: "joined" };
+        } catch (e) {
+            // The code is the credential to the group: never logged.
+            this.log.warn({ session: this.id, jid, status: joinErrorCode(e), err: (e as Error)?.message }, "join by link failed");
+            throw e;
+        }
     }
 
     async groupInfo(jid: string) {

@@ -16,8 +16,9 @@ import {
     buildCloudSendResponse,
     parseCloudSendRequest,
 } from "./cloud.js";
-import { toWaJid, toUserId } from "./jid.js";
+import { toChatId, toWaJid, toUserId } from "./jid.js";
 import { NOT_MEMBER_MESSAGE, isLeavableGroupJid, isNotMember, leaveFailure } from "./groupLeave.js";
+import { inviteCodeOf, joinFailure } from "./groupJoin.js";
 import { sniffMime } from "./sniff.js";
 
 const SAFE_MEDIA_MIMES = new Set([
@@ -178,6 +179,44 @@ export function makeApiRouter(manager: SessionManager): Router {
         } catch (e) {
             const { status, message } = leaveFailure(e);
             res.status(status).json({ error: { message } });
+        }
+    });
+
+    /**
+     * Join a group from its invite link. Like the leave, it has no Meta
+     * equivalent and exists because a bot that is handed a link needs it.
+     *
+     * Body: `{ "invite": "<chat.whatsapp.com link, the message it came in, or the bare code>" }`.
+     *
+     * 200 `joined: true` is in the group — `already_member: true` beside it when
+     * the number was in it before the call, in which case no group event is
+     * sent. 202 `pending: true` is a request filed with the group's admins: not
+     * in, and a group event follows only if one of them approves. Every refusal
+     * carries `error.reason`, one stable word (see `JoinRefusal`).
+     */
+    router.post("/groups/join", async (req: ApiRequest, res) => {
+        const code = inviteCodeOf(req.body?.invite);
+        if (!code) {
+            refused(req, "no invite link");
+            res.status(400).json({ error: { message: "invite is not a chat.whatsapp.com link or an invite code", reason: "invalid_link" } });
+            return;
+        }
+        try {
+            const r = await sessionOf(req).joinGroup(code);
+            const pending = r.outcome === "pending";
+            res.status(pending ? 202 : 200).json({
+                id: toChatId(r.jid),
+                // Both spellings, as GET /groups/:id.
+                name: r.subject,
+                subject: r.subject,
+                participants_count: r.size,
+                joined: !pending,
+                ...(pending ? { pending: true } : {}),
+                ...(r.outcome === "already" ? { already_member: true } : {}),
+            });
+        } catch (e) {
+            const { status, reason, message } = joinFailure(e);
+            res.status(status).json({ error: { message, reason } });
         }
     });
 
