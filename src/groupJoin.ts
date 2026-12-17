@@ -139,8 +139,11 @@ export type JoinRefusal =
  * The codes are XMPP stanza errors, read off Boom's `data` like every other
  * refusal here. 401 `not-authorized` and 410 `gone` are both what a link that
  * was reset or revoked gets (the accept answers one, the lookup the other);
- * 404 and 406 are a code WhatsApp does not know. 403 is WhatsApp declining
- * this number in particular — removed by an admin, or not allowed in.
+ * 404 and 406 are a code WhatsApp does not know, and 400 `bad-request` is what
+ * a code it cannot even read gets (seen live for a made-up one, 2026-12-17):
+ * to the person holding the link all three are "this link is not valid".
+ * 403 is WhatsApp declining this number in particular — removed by an admin,
+ * or not allowed in.
  */
 export function joinFailure(e: unknown): { status: number; reason: JoinRefusal; message: string } {
     if (e instanceof NotConnectedError) return { status: 503, reason: "not_connected", message: e.message };
@@ -149,6 +152,7 @@ export function joinFailure(e: unknown): { status: number; reason: JoinRefusal; 
         case 401:
         case 410:
             return { status: 410, reason: "revoked_link", message: "this invite link was reset or revoked" };
+        case 400:
         case 404:
         case 406:
             return { status: 404, reason: "invalid_link", message: "this invite link is not valid" };

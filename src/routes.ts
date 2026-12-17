@@ -18,7 +18,7 @@ import {
 } from "./cloud.js";
 import { toChatId, toWaJid, toUserId } from "./jid.js";
 import { NOT_MEMBER_MESSAGE, isLeavableGroupJid, isNotMember, leaveFailure } from "./groupLeave.js";
-import { inviteCodeOf, joinFailure } from "./groupJoin.js";
+import { inviteCodeOf, joinErrorCode, joinFailure } from "./groupJoin.js";
 import { sniffMime } from "./sniff.js";
 
 const SAFE_MEDIA_MIMES = new Set([
@@ -215,6 +215,35 @@ export function makeApiRouter(manager: SessionManager): Router {
                 ...(r.outcome === "already" ? { already_member: true } : {}),
             });
         } catch (e) {
+            const { status, reason, message } = joinFailure(e);
+            res.status(status).json({ error: { message, reason } });
+        }
+    });
+
+    /**
+     * What an invite link points at, without joining. A POST with the link in
+     * the body, like the join: a code in a path ends up in every access log
+     * between here and the caller, and the code is the way into the group.
+     */
+    router.post("/groups/invite-info", async (req: ApiRequest, res) => {
+        const code = inviteCodeOf(req.body?.invite);
+        if (!code) {
+            refused(req, "no invite link");
+            res.status(400).json({ error: { message: "invite is not a chat.whatsapp.com link or an invite code", reason: "invalid_link" } });
+            return;
+        }
+        try {
+            const r = await sessionOf(req).inviteInfo(code);
+            res.json({
+                id: toChatId(r.jid),
+                name: r.subject,
+                subject: r.subject,
+                participants_count: r.size,
+                approval_required: r.approval,
+                already_member: r.member,
+            });
+        } catch (e) {
+            logger.warn({ session: sessionOf(req).id, status: joinErrorCode(e), err: (e as Error)?.message }, "invite lookup failed");
             const { status, reason, message } = joinFailure(e);
             res.status(status).json({ error: { message, reason } });
         }

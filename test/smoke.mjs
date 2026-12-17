@@ -457,6 +457,19 @@ try {
         `status=${joinNotLink.status}`
     );
 
+    const INFO = `${base}/groups/invite-info`;
+    const infoNoAuth = await fetch(INFO, { ...joinBody(LINK), headers: { "content-type": "application/json" } });
+    check("looking an invite up needs a bot token", infoNoAuth.status === 401, `status=${infoNoAuth.status}`);
+    const infoDown = await fetch(INFO, { ...joinBody(LINK), headers: jsonAuth(tokenA) });
+    const infoDownJson = await infoDown.json().catch(() => null);
+    check(
+        "looking an invite up on a number that isn't connected is a 503 that says so",
+        infoDown.status === 503 && infoDownJson?.error?.reason === "not_connected",
+        `status=${infoDown.status}`
+    );
+    const infoNotLink = await fetch(INFO, { ...joinBody("not a link"), headers: jsonAuth(tokenA) });
+    check("looking up something that isn't an invite link is a 400", infoNotLink.status === 400, `status=${infoNotLink.status}`);
+
     const joinEmpty = await fetch(JOIN, { method: "POST", headers: authOf(tokenA) });
     check("joining with no body is a 400", joinEmpty.status === 400, `status=${joinEmpty.status}`);
 

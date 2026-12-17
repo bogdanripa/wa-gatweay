@@ -1779,11 +1779,12 @@ export class Session {
      * Join a group from an invite code, and say which of three things happened:
      * in, already in, or waiting for an admin to approve.
      *
-     * Three round trips, each for a reason. The lookup turns a dead link into
-     * its own answer before anything is attempted, and is the only place the
-     * group's name comes from when the join ends as a request. The roster read
-     * answers "already in" from WhatsApp rather than from the accept, so a
-     * number that is in the group is never announced as newly added. The accept
+     * Three round trips, each for a reason. The lookup (inviteInfo) turns a
+     * dead link into its own answer before anything is attempted, and is the
+     * only place the group's name comes from when the join ends as a request.
+     * Its roster read answers "already in" from WhatsApp rather than from the
+     * accept, so a number that is in the group is never announced as newly
+     * added. The accept
      * is sent and its reply read here rather than via `sock.groupAcceptInvite`,
      * which reports a timeout as a join to `undefined` (see groupJoin.ts).
      *
@@ -1791,27 +1792,16 @@ export class Session {
      * number — once, even when WhatsApp's own notification arrives too.
      */
     async joinGroup(code: string): Promise<{ jid: string; subject: string; size: number; outcome: "joined" | "already" | "pending" }> {
-        if (!this.sock || this.status !== "connected") {
-            throw new NotConnectedError(`session "${this.id}" not connected (status: ${this.status})`);
-        }
-        const sock = this.sock;
         let jid: string | undefined;
         try {
-            const info = readInviteInfo(await sock.query(inviteStanza(code, "get") as any));
+            const info = await this.inviteInfo(code);
             jid = info.jid;
             const answer = { jid: info.jid, subject: info.subject, size: info.size };
-
-            // Only a member can read a group's roster, so reading it is the answer.
-            try {
-                const meta = await sock.groupMetadata(info.jid);
-                if (meta.participants.some((p) => this.isSelf(p))) {
-                    this.groupCache.set(info.jid, { meta, at: Date.now() });
-                    this.log.info({ session: this.id, jid: info.jid }, "join by link: already a member");
-                    return { ...answer, subject: meta.subject || info.subject, outcome: "already" };
-                }
-            } catch {
-                // Not a member (the usual answer), or the read failed: the accept decides.
+            if (info.member) {
+                this.log.info({ session: this.id, jid: info.jid }, "join by link: already a member");
+                return { ...answer, outcome: "already" };
             }
+            const sock = this.sock!;
 
             this.joins.begin(info.jid);
             let res: { jid: string; pending: boolean };
@@ -1848,6 +1838,36 @@ export class Session {
             this.log.warn({ session: this.id, jid, status: joinErrorCode(e), err: (e as Error)?.message }, "join by link failed");
             throw e;
         }
+    }
+
+    /**
+     * What an invite code points at, without joining: the group, whether its
+     * admins approve new members, and whether this number is in it already.
+     *
+     * `member` is read from WhatsApp, not from the cache: only a member can
+     * read a group's roster, so reading it is the answer. A failed read is
+     * "not a member" — the usual answer — and the accept, if one follows, is
+     * what decides.
+     */
+    async inviteInfo(code: string): Promise<{ jid: string; subject: string; size: number; approval: boolean; member: boolean }> {
+        if (!this.sock || this.status !== "connected") {
+            throw new NotConnectedError(`session "${this.id}" not connected (status: ${this.status})`);
+        }
+        const sock = this.sock;
+        const info = readInviteInfo(await sock.query(inviteStanza(code, "get") as any));
+        let member = false;
+        let subject = info.subject;
+        try {
+            const meta = await sock.groupMetadata(info.jid);
+            if (meta.participants.some((p) => this.isSelf(p))) {
+                member = true;
+                subject = meta.subject || subject;
+                this.groupCache.set(info.jid, { meta, at: Date.now() });
+            }
+        } catch {
+            // Not a member, or the read failed.
+        }
+        return { ...info, subject, member };
     }
 
     async groupInfo(jid: string) {

@@ -116,6 +116,8 @@ test("each refusal has its status and its one word", () => {
     // A code WhatsApp does not know.
     assert.deepEqual(of(stanzaError(406, "not-acceptable")), [404, "invalid_link"]);
     assert.deepEqual(of(stanzaError(404, "item-not-found")), [404, "invalid_link"]);
+    // …or cannot read at all: what a made-up code got from WhatsApp, live.
+    assert.deepEqual(of(stanzaError(400, "bad-request")), [404, "invalid_link"]);
     assert.deepEqual(of(stanzaError(403, "forbidden")), [403, "not_allowed"]);
     assert.deepEqual(of(stanzaError(419, "resource-limit")), [409, "group_full"]);
     assert.deepEqual(of(stanzaError(429, "rate-overlimit")), [429, "rate_limited"]);
