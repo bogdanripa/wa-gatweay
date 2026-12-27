@@ -135,6 +135,8 @@ One send endpoint, as Meta has it. The per-verb routes this started with (`/mess
 
 Inbound webhook events: `messages[]` (text, image, GIF, voice, audio, document, link preview, contact cards as Meta's `contacts` type), `groups[]`, `contacts[]`, `messages_updates[]` (poll tallies). With `typingEvents` on, also our own `presence` change for 1:1 chats: `presences[]` of `{ from, state: "typing" | "recording" | "paused" | "online" | "offline", timestamp, last_seen? }` — online/offline for people who wrote 1:1 in the last week, `last_seen` (epoch seconds) when their privacy settings show it — Meta has no such webhook, so a number that didn't ask never sends one.
 
+**`history`**: when a member shares a group's recent messages with a number that was just added (WhatsApp's "send recent messages"), they arrive in Meta's `history` shape, never as live `messages`: `history[].threads[].messages[]`, where the thread's `id` is the group id, split into deliveries of at most ~60 KB with `metadata.chunk_order` and `metadata.progress` (100 on the last). Media carries its caption but no link or id. `shared_by` is the member who sent it. Discarded if the number has no webhook.
+
 Plus gateway-only: `GET /api/health`, `GET /api/ready`, `GET /api/media/:id`.
 
 And the management API behind the console, all of it requiring `Authorization: Bearer <WA_MANAGEMENT_KEY>`:

@@ -381,6 +381,23 @@ export function buildCloudMessageEvent(
     meta: CloudMetadata,
     media?: ResolvedMedia
 ): Record<string, any> | null {
+    const message = cloudMessage(waMessage, cls, ids, media);
+    if (!message) return null;
+
+    const value: Record<string, any> = { messages: [message] };
+    if (ids.senderName) {
+        value.contacts = [{ profile: { name: ids.senderName }, wa_id: message.from }];
+    }
+    return envelope(meta, "messages", value);
+}
+
+/** One message object, the element of `messages[]`. Null for a kind that is never forwarded. */
+export function cloudMessage(
+    waMessage: proto.IWebMessageInfo,
+    cls: Classification,
+    ids: ResolvedIds,
+    media?: ResolvedMedia
+): Record<string, any> | null {
     if (cls.kind === "skip") return null;
 
     const chatId = toChatId(ids.chatJid);
@@ -464,12 +481,55 @@ export function buildCloudMessageEvent(
             message.text = { body: cls.preview?.title || "" };
             break;
     }
+    return message;
+}
 
-    const value: Record<string, any> = { messages: [message] };
-    if (ids.senderName) {
-        value.contacts = [{ profile: { name: ids.senderName }, wa_id: from }];
+/**
+ * The most one history delivery carries. Many consumers run Express with its
+ * default 100 KB body limit, and a refused delivery is lost after four tries.
+ */
+export const HISTORY_CHUNK_BYTES = 60_000;
+
+/**
+ * Past messages someone shared with this number when it joined a group.
+ *
+ * Meta's `history` webhook (the one it sends when a business onboards an
+ * existing WhatsApp number): `history[].threads[]`, each with an `id` and its
+ * `messages[]`, and `metadata.chunk_order` / `metadata.progress` across the
+ * deliveries. Here a thread is a group. Its own field on purpose: these must
+ * never look like live `messages`, or a bot answers last week's questions.
+ *
+ * Media carries its caption and no link or id, because nothing was downloaded.
+ * `shared_by` (who sent the history) and `contacts` are ours beside Meta's.
+ */
+export function buildCloudHistoryEvents(
+    groupJid: string,
+    sharedBy: string,
+    messages: Array<{ message: Record<string, any>; name?: string }>,
+    meta: CloudMetadata,
+    maxBytes = HISTORY_CHUNK_BYTES
+): Record<string, any>[] {
+    const chunks: Array<typeof messages> = [];
+    let size = Infinity;
+    for (const m of messages) {
+        const bytes = Buffer.byteLength(JSON.stringify(m)) + 100;   // its line in `contacts`
+        if (size + bytes > maxBytes) { chunks.push([]); size = 0; }
+        chunks[chunks.length - 1].push(m);
+        size += bytes;
     }
-    return envelope(meta, "messages", value);
+    return chunks.map((chunk, i) => {
+        const names = new Map(chunk.filter((m) => m.name).map((m) => [m.message.from as string, m.name!]));
+        return envelope(meta, "history", {
+            ...(names.size ? { contacts: [...names].map(([wa_id, name]) => ({ profile: { name }, wa_id })) } : {}),
+            history: [
+                {
+                    metadata: { phase: 0, chunk_order: i + 1, progress: Math.floor(((i + 1) / chunks.length) * 100) },
+                    shared_by: sharedBy,
+                    threads: [{ id: toChatId(groupJid), messages: chunk.map((m) => m.message) }],
+                },
+            ],
+        });
+    });
 }
 
 /**
