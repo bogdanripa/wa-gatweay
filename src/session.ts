@@ -20,6 +20,7 @@ import { describeMessage, isConversationMessage, matchesQuery, type HistoryAncho
 import { useMongoAuthState } from "./authState.js";
 import { NotConnectedError, assertLeft, isNotMember, leaveStanza, waErrorCode } from "./groupLeave.js";
 import { JoinAnnouncements, inviteStanza, isAlreadyMember, joinErrorCode, readInviteInfo, readJoin } from "./groupJoin.js";
+import { MAX_BUNDLE_BYTES, historyGroup, historySender, openBundle, readHistory } from "./groupHistory.js";
 import { MediaStore } from "./media.js";
 import { fetchSafeMedia } from "./ssrf.js";
 import { WebhookSender } from "./webhook.js";
@@ -36,7 +37,9 @@ import {
     buildCloudContactsEvent,
     buildCloudGroupEvent,
     type GroupChange,
+    buildCloudHistoryEvents,
     buildCloudMessageEvent,
+    cloudMessage,
     buildCloudPollVoteEvent,
     buildCloudCallEvent,
     buildCloudPresenceEvent,
@@ -771,6 +774,16 @@ export class Session {
         // would double every interaction log. Drop them here.
         if (msg.key.fromMe) return;
 
+        // Not awaited: it downloads a file, and the messages behind it in this
+        // batch are live ones.
+        const bundle = unwrap(msg.message)?.messageHistoryBundle;
+        if (bundle) {
+            void this.handleHistoryBundle(msg, bundle).catch((e) =>
+                this.log.error({ e, id: msg.key.id, jid: msg.key.remoteJid }, "could not read shared group history")
+            );
+            return;
+        }
+
         const cls = classify(msg.message);
         if (cls.kind === "skip") {
             // Still counts as proof the socket is delivering, so record it — but
@@ -928,6 +941,77 @@ export class Session {
         );
 
         if (event) await this.webhook.send(event);
+    }
+
+    /**
+     * The recent messages a member shared with this number on joining a group,
+     * delivered as `history` events (never as live `messages`). Nothing of it
+     * is stored here: read, forwarded, dropped.
+     */
+    private async handleHistoryBundle(msg: WAMessage, bundle: proto.Message.IMessageHistoryBundle) {
+        const trace = { id: msg.key.id, jid: msg.key.remoteJid, announced: Number(bundle.messageHistoryMetadata?.messageCount) || undefined };
+        // Someone else's private business unless a bot is there to read it.
+        if (!this.cfg.webhookUrl) {
+            this.log.info(trace, "group history shared, no webhook configured, discarded");
+            return;
+        }
+        this.log.info(trace, "group history shared");
+
+        // Only ever a path on WhatsApp's media host, whatever the sender wrote.
+        const path = String(bundle.directPath || "");
+        if (!path.startsWith("/")) throw new Error("the bundle has no direct path");
+        const res = await fetch(`https://mmg.whatsapp.net${path}`, {
+            headers: { Origin: "https://web.whatsapp.com" },
+            redirect: "error",
+            signal: AbortSignal.timeout(20_000),
+        });
+        if (!res.ok || !res.body) throw new Error(`WhatsApp's media host answered ${res.status}`);
+        const parts: Uint8Array[] = [];
+        let size = 0;
+        for await (const part of res.body as unknown as AsyncIterable<Uint8Array>) {
+            size += part.length;
+            if (size > MAX_BUNDLE_BYTES) throw new Error("the history file is too large");
+            parts.push(part);
+        }
+        const shared = readHistory(openBundle(Buffer.concat(parts), bundle));
+
+        const groupJid = historyGroup(msg.key.remoteJid, shared);
+        if (!groupJid) throw new Error("no single group the shared messages belong to");
+        const key = msg.key as typeof msg.key & { participantAlt?: string; remoteJidAlt?: string };
+        const inGroup = isGroupJid(key.remoteJid);
+        const sharer = String((inGroup ? key.participant || msg.participant : key.remoteJid) || "");
+        const sharerPn = await this.resolveToPn(sharer, inGroup ? key.participantAlt : key.remoteJidAlt);
+        // The roster also fills the cache that resolves the senders below.
+        const roster = (await this.getGroupMetadata(groupJid).catch((e) => {
+            this.log.warn({ e, jid: groupJid }, "could not read the roster for a shared history");
+            return undefined;
+        }))?.participants;
+        if (!inGroup) {
+            const ids = new Set([digitsOf(sharer), digitsOf(sharerPn)]);
+            const member = roster?.some((p) => [p.id, (p as any).lid, p.phoneNumber].some((x) => x && ids.has(digitsOf(x))));
+            if (!member) throw new Error("the history came from someone who is not in that group");
+        }
+
+        // One lookup per person, not per message: a miss logs a warning each time.
+        const people = new Map<string, string>([[sharer, sharerPn]]);
+        const messages: Array<{ message: Record<string, any>; name?: string }> = [];
+        for (const m of shared) {
+            if (m.key?.remoteJid && isGroupJid(m.key.remoteJid) && m.key.remoteJid !== groupJid) continue;
+            const from = historySender(m, sharer);
+            const cls = classify(m.message);
+            if (!from || cls.kind === "reaction") continue;
+            if (!people.has(from)) people.set(from, (await this.resolveParticipant(from, groupJid, "the sender of a shared message")) ?? from);
+            await this.resolveMentions(cls, m as WAMessage, groupJid);
+            const message = cloudMessage(m, cls, { chatJid: groupJid, senderJid: people.get(from)! });
+            if (!message) continue;
+            // Its key was never remembered, so the file could not be fetched by it.
+            if (message.document) delete message.document.id;
+            messages.push({ message, name: m.pushName || undefined });
+        }
+
+        const events = buildCloudHistoryEvents(groupJid, toUserId(sharerPn), messages, this.cloudMeta());
+        this.log.info({ ...trace, group: groupJid, read: shared.length, forwarded: messages.length, deliveries: events.length }, "group history read");
+        for (const event of events) await this.webhook.send(event);
     }
 
     /**
