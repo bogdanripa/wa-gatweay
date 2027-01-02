@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, writeFile, unlink } from "node:fs/promises";
+import { lstat, mkdir, readdir, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { downloadMediaMessage, type WAMessage, type WASocket } from "baileys";
 import { config } from "./config.js";
@@ -106,27 +106,41 @@ export class MediaStore {
     }
 
     /**
-     * Mongo's TTL index expires the *record*; the file on disk needs its own
-     * sweep or the container fills up. Runs hourly.
+     * Deletes every file directly in the media folder older than the TTL, and
+     * its record if there still is one.
+     *
+     * Goes by what is on disk, never by the records: Mongo's TTL index expires
+     * those at the same age, usually before this runs, and a file looked up
+     * through its record was then never found again. Folders are left alone —
+     * `uploads/` has its own sweep.
      */
-    startCleanup() {
-        const sweep = async () => {
-            try {
-                const cutoff = new Date(Date.now() - config.mediaTtlHours * 3600_000);
-                // Anything whose record has already expired is unreachable anyway.
-                const stale = await this.stores.media
-                    .find({ createdAt: { $lt: cutoff } })
-                    .toArray();
-                for (const doc of stale) {
-                    await unlink(doc.path).catch(() => {});
-                    await this.stores.media.deleteOne({ _id: doc._id });
+    async sweep(dir = config.mediaDir, ttlMs = config.mediaTtlHours * 3600_000) {
+        try {
+            const cutoff = Date.now() - ttlMs;
+            const gone: string[] = [];
+            for (const name of await readdir(dir)) {
+                const path = join(dir, name);
+                try {
+                    const st = await lstat(path);
+                    if (st.isDirectory() || st.mtimeMs >= cutoff) continue;
+                    await unlink(path);
+                    gone.push(name);
+                } catch (e) {
+                    // One stubborn file must not keep the rest on disk.
+                    logger.error({ e, id: name }, "media file not swept");
                 }
-                if (stale.length) logger.info({ n: stale.length }, "media swept");
-            } catch (e) {
-                logger.error({ e }, "media sweep failed");
             }
-        };
-        setInterval(sweep, 3600_000).unref();
-        void sweep();
+            if (!gone.length) return;
+            logger.info({ n: gone.length }, "media swept");
+            await this.stores.media.deleteMany({ _id: { $in: gone } });
+        } catch (e) {
+            logger.error({ e }, "media sweep failed");
+        }
+    }
+
+    /** At boot and hourly, so a file is gone within an hour of its TTL. */
+    startCleanup() {
+        setInterval(() => void this.sweep(), 3600_000).unref();
+        void this.sweep();
     }
 }

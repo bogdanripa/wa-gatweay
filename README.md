@@ -225,7 +225,7 @@ That starts an in-memory mongod, the real gateway, and a local stand-in for Piro
 - **A session shows `logged-out`?** That device was unlinked from the phone. Only that session's credentials are wiped; use **Unlink & re-pair** on its card for a fresh QR.
 - **Lost a bot's token?** The console shows it — **Show token** on that number's card. If it leaked, **Rotate token** revokes it immediately, and the bot goes silent until its token is updated.
 - **`FAILED TO PERSIST CREDENTIALS` in the logs?** Fix it immediately — that session won't survive the next restart.
-- **Disk filling up?** Media is swept hourly against `WA_MEDIA_TTL_HOURS`, but a chatty month of images across several numbers adds up on a Pi.
+- **Disk filling up?** Media files older than `WA_MEDIA_TTL_HOURS` are deleted at boot and hourly, going by what is on disk, but a chatty month of images across several numbers adds up on a Pi.
 
 ---
 
